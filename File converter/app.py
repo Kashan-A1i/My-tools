@@ -4,6 +4,7 @@ Built with PyQt6
 """
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -14,7 +15,7 @@ _PROJECT_DIR = str(Path(__file__).resolve().parent)
 if _PROJECT_DIR not in sys.path:
     sys.path.insert(0, _PROJECT_DIR)
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QItemSelectionModel
 from PyQt6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -29,6 +30,21 @@ from converter_engine import (
 
 # Item data role on the Status cell: settings signature of a successful conversion
 CONVERTED_ROLE = Qt.ItemDataRole.UserRole + 1
+
+# Table column indices
+COL_ORDER = 0
+COL_NAME = 1
+COL_TYPE = 2
+COL_SIZE = 3
+COL_STATUS = 4
+
+
+def natural_sort_key(text: str):
+    """Sort key that orders embedded numbers naturally (e.g. Slide 2 before Slide 10)."""
+    return [
+        int(part) if part.isdigit() else part.lower()
+        for part in re.split(r"(\d+)", text)
+    ]
 
 
 def format_size(size_bytes: int) -> str:
@@ -193,6 +209,224 @@ class DropZone(QFrame):
             self.files_dropped.emit(paths)
 
 
+class ReorderableFileTable(QTableWidget):
+    """File table supporting drag-and-drop row reordering, Up/Down moves, and external file drops."""
+    rows_reordered = pyqtSignal()
+    files_dropped = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(0, 5, parent)
+        self._reordering_enabled = True
+
+        self.setHorizontalHeaderLabels(["#", "File Name", "Type", "Size", "Status"])
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setAlternatingRowColors(True)
+        self.verticalHeader().setVisible(False)
+        self.setShowGrid(False)
+
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropOverwriteMode(False)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def set_reordering_enabled(self, enabled: bool):
+        self._reordering_enabled = enabled
+        self.setDragEnabled(enabled)
+        self.setAcceptDrops(enabled)
+        self.viewport().setAcceptDrops(enabled)
+
+    def selected_row_indices(self) -> List[int]:
+        return sorted({idx.row() for idx in self.selectedIndexes()})
+
+    def _select_rows(self, rows: List[int]):
+        self.clearSelection()
+        if not rows:
+            return
+        sel_model = self.selectionModel()
+        flags = (
+            QItemSelectionModel.SelectionFlag.Select
+            | QItemSelectionModel.SelectionFlag.Rows
+        )
+        for r in rows:
+            if 0 <= r < self.rowCount():
+                sel_model.select(self.model().index(r, 0), flags)
+        self.setCurrentCell(
+            rows[0], COL_NAME,
+            QItemSelectionModel.SelectionFlag.NoUpdate
+        )
+
+    def _swap_rows(self, r1: int, r2: int):
+        for col in range(self.columnCount()):
+            item1 = self.takeItem(r1, col)
+            item2 = self.takeItem(r2, col)
+            if item2 is not None:
+                self.setItem(r1, col, item2)
+            if item1 is not None:
+                self.setItem(r2, col, item1)
+
+    def move_rows(self, src_rows: List[int], target_row: int) -> bool:
+        """Move `src_rows` so they are placed at `target_row` (in pre-removal indices)."""
+        if not self._reordering_enabled or not src_rows:
+            return False
+
+        row_count = self.rowCount()
+        src_rows = sorted({r for r in src_rows if 0 <= r < row_count})
+        if not src_rows:
+            return False
+
+        target_row = max(0, min(target_row, row_count))
+        shift = sum(1 for r in src_rows if r < target_row)
+        insert_at = target_row - shift
+
+        src_set = set(src_rows)
+        remaining = [r for r in range(row_count) if r not in src_set]
+        new_order = remaining[:insert_at] + src_rows + remaining[insert_at:]
+        if new_order == list(range(row_count)):
+            return False
+
+        # Extract items from all rows in the desired final order
+        taken_rows = [
+            [self.takeItem(r, c) for c in range(self.columnCount())]
+            for r in new_order
+        ]
+        for new_r, row_items in enumerate(taken_rows):
+            for c, item in enumerate(row_items):
+                if item is not None:
+                    self.setItem(new_r, c, item)
+
+        self._select_rows(list(range(insert_at, insert_at + len(src_rows))))
+        self.rows_reordered.emit()
+        return True
+
+    def move_selected_up(self) -> bool:
+        if not self._reordering_enabled:
+            return False
+        src_rows = self.selected_row_indices()
+        if not src_rows or src_rows[0] == 0:
+            return False
+        for r in src_rows:
+            self._swap_rows(r, r - 1)
+        self._select_rows([r - 1 for r in src_rows])
+        self.rows_reordered.emit()
+        return True
+
+    def move_selected_down(self) -> bool:
+        if not self._reordering_enabled:
+            return False
+        src_rows = self.selected_row_indices()
+        if not src_rows or src_rows[-1] >= self.rowCount() - 1:
+            return False
+        for r in reversed(src_rows):
+            self._swap_rows(r, r + 1)
+        self._select_rows([r + 1 for r in src_rows])
+        self.rows_reordered.emit()
+        return True
+
+    def sort_by_name(self, reverse: bool = False) -> bool:
+        if not self._reordering_enabled or self.rowCount() < 2:
+            return False
+        row_count = self.rowCount()
+        selected_paths = {
+            self.item(r, COL_NAME).data(Qt.ItemDataRole.UserRole)
+            for r in self.selected_row_indices()
+        }
+        new_order = sorted(
+            range(row_count),
+            key=lambda r: natural_sort_key(self.item(r, COL_NAME).text()),
+            reverse=reverse,
+        )
+        if new_order == list(range(row_count)):
+            return False
+
+        taken_rows = [
+            [self.takeItem(r, c) for c in range(self.columnCount())]
+            for r in new_order
+        ]
+        for new_r, row_items in enumerate(taken_rows):
+            for c, item in enumerate(row_items):
+                if item is not None:
+                    self.setItem(new_r, c, item)
+
+        new_sel = [
+            r for r in range(row_count)
+            if self.item(r, COL_NAME).data(Qt.ItemDataRole.UserRole) in selected_paths
+        ]
+        self._select_rows(new_sel)
+        self.rows_reordered.emit()
+        return True
+
+    def keyPressEvent(self, event):
+        if self._reordering_enabled and event.modifiers() == Qt.KeyboardModifier.AltModifier:
+            if event.key() == Qt.Key.Key_Up:
+                self.move_selected_up()
+                return
+            if event.key() == Qt.Key.Key_Down:
+                self.move_selected_down()
+                return
+        super().keyPressEvent(event)
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if not self._reordering_enabled:
+            event.ignore()
+            return
+        if event.source() is self or event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if not self._reordering_enabled:
+            event.ignore()
+            return
+        if event.source() is self:
+            super().dragMoveEvent(event)
+            event.acceptProposedAction()
+        elif event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent):
+        if not self._reordering_enabled:
+            event.ignore()
+            return
+        if event.source() is not self:
+            if event.mimeData().hasUrls():
+                paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+                if paths:
+                    self.files_dropped.emit(paths)
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+
+        src_rows = self.selected_row_indices()
+        if not src_rows:
+            event.ignore()
+            return
+
+        drop_index = self.indexAt(event.position().toPoint())
+        indicator = self.dropIndicatorPosition()
+        if not drop_index.isValid() or indicator == QAbstractItemView.DropIndicatorPosition.OnViewport:
+            target_row = self.rowCount()
+        elif indicator == QAbstractItemView.DropIndicatorPosition.BelowItem:
+            target_row = drop_index.row() + 1
+        elif indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
+            target_row = drop_index.row()
+        else:  # OnItem
+            target_row = drop_index.row() + 1 if drop_index.row() > src_rows[0] else drop_index.row()
+
+        self.move_rows(src_rows, target_row)
+        # Prevent QAbstractItemView.startDrag from deleting the moved rows after MoveAction
+        event.setDropAction(Qt.DropAction.IgnoreAction)
+        event.accept()
+
+
 class OmniConvertApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -204,11 +438,13 @@ class OmniConvertApp(QMainWindow):
         self._all_workers: List[BatchConversionWorker] = []
         self._converting = False
         self._active_signature = ""
+        self._sort_ascending = True
         self.file_records: Dict[str, str] = {}
         self.custom_output_dir: str = ""
 
         self._init_ui()
         self._apply_stylesheet()
+        self._update_reorder_buttons()
 
     def _init_ui(self):
         central = QWidget()
@@ -227,38 +463,67 @@ class OmniConvertApp(QMainWindow):
 
         # File List Header
         list_header = QHBoxLayout()
+        list_header.setSpacing(6)
         self.lbl_count = QLabel("0 files selected")
         self.lbl_count.setObjectName("CountLabel")
         list_header.addWidget(self.lbl_count)
+
+        self.lbl_reorder_hint = QLabel("• Drag rows or use ↑ / ↓ to set conversion & merge order")
+        self.lbl_reorder_hint.setObjectName("SubtleLabel")
+        self.lbl_reorder_hint.setVisible(False)
+        list_header.addWidget(self.lbl_reorder_hint)
         list_header.addStretch()
+
+        self.btn_move_up = QPushButton("↑ Up")
+        self.btn_move_up.setObjectName("TextBtn")
+        self.btn_move_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_move_up.setToolTip("Move selected file(s) up (Alt+Up)")
+        self.btn_move_up.clicked.connect(self.move_selected_up)
+
+        self.btn_move_down = QPushButton("↓ Down")
+        self.btn_move_down.setObjectName("TextBtn")
+        self.btn_move_down.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_move_down.setToolTip("Move selected file(s) down (Alt+Down)")
+        self.btn_move_down.clicked.connect(self.move_selected_down)
+
+        self.btn_sort = QPushButton("Sort A–Z")
+        self.btn_sort.setObjectName("TextBtn")
+        self.btn_sort.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sort.setToolTip("Sort files naturally by name (toggles A–Z / Z–A)")
+        self.btn_sort.clicked.connect(self.sort_files_by_name)
 
         self.btn_remove = QPushButton("Remove Selected")
         self.btn_remove.setObjectName("TextBtn")
+        self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove.clicked.connect(self.remove_selected)
 
         self.btn_clear = QPushButton("Clear List")
         self.btn_clear.setObjectName("TextBtn")
+        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(self.clear_all)
 
+        list_header.addWidget(self.btn_move_up)
+        list_header.addWidget(self.btn_move_down)
+        list_header.addWidget(self.btn_sort)
+        list_header.addSpacing(6)
         list_header.addWidget(self.btn_remove)
         list_header.addWidget(self.btn_clear)
         layout.addLayout(list_header)
 
-        # File Table (Clean 4 columns)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["File Name", "Type", "Size", "Status"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setShowGrid(False)
+        # File Table (Order # + 4 columns, drag-and-drop reorderable)
+        self.table = ReorderableFileTable()
         self.table.doubleClicked.connect(self._on_row_double_click)
+        self.table.rows_reordered.connect(self._on_rows_reordered)
+        self.table.files_dropped.connect(self.add_paths)
+        self.table.itemSelectionChanged.connect(self._update_reorder_buttons)
 
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(COL_ORDER, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(COL_ORDER, 44)
+        header.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(COL_TYPE, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(COL_SIZE, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeMode.Stretch)
 
         layout.addWidget(self.table, stretch=1)
 
@@ -491,6 +756,11 @@ class OmniConvertApp(QMainWindow):
                 background-color: #e2e8f0;
                 color: #0f172a;
             }
+            QPushButton#TextBtn:disabled, QPushButton#SmallBtn:disabled {
+                color: #94a3b8;
+                border-color: #e2e8f0;
+                background-color: transparent;
+            }
             QPushButton#ConvertBtn {
                 background-color: #16a34a;
                 color: #ffffff;
@@ -650,7 +920,7 @@ class OmniConvertApp(QMainWindow):
             os.startfile(self.custom_output_dir)
             return
         if self.table.rowCount() > 0:
-            first_path = self.table.item(0, 0).data(Qt.ItemDataRole.UserRole)
+            first_path = self.table.item(0, COL_NAME).data(Qt.ItemDataRole.UserRole)
             if first_path and os.path.exists(first_path):
                 os.startfile(str(Path(first_path).parent))
                 return
@@ -685,10 +955,14 @@ class OmniConvertApp(QMainWindow):
             if p_obj.is_file():
                 collected.append(p_obj)
             elif p_obj.is_dir():
-                for sub in p_obj.rglob("*"):
-                    if sub.is_file() and not sub.name.startswith("~$"):
-                        if sub.suffix.lower().lstrip(".") in valid_exts:
-                            collected.append(sub)
+                dir_files = [
+                    sub for sub in p_obj.rglob("*")
+                    if sub.is_file()
+                    and not sub.name.startswith("~$")
+                    and sub.suffix.lower().lstrip(".") in valid_exts
+                ]
+                dir_files.sort(key=lambda f: natural_sort_key(str(f)))
+                collected.extend(dir_files)
 
         for fpath in collected:
             norm = os.path.normcase(os.path.abspath(str(fpath)))
@@ -704,6 +978,11 @@ class OmniConvertApp(QMainWindow):
             row = self.table.rowCount()
             self.table.insertRow(row)
 
+            order_item = QTableWidgetItem(str(row + 1))
+            order_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            order_item.setForeground(QColor("#64748b"))
+            order_item.setToolTip("Drag row or use Up/Down buttons to reorder")
+
             name_item = QTableWidgetItem(fpath.name)
             name_item.setData(Qt.ItemDataRole.UserRole, str(fpath.resolve()))
             name_item.setToolTip(str(fpath.resolve()))
@@ -717,26 +996,65 @@ class OmniConvertApp(QMainWindow):
             status_item = QTableWidgetItem("Ready")
             status_item.setForeground(QColor("#64748b"))
 
-            self.table.setItem(row, 0, name_item)
-            self.table.setItem(row, 1, type_item)
-            self.table.setItem(row, 2, size_item)
-            self.table.setItem(row, 3, status_item)
+            self.table.setItem(row, COL_ORDER, order_item)
+            self.table.setItem(row, COL_NAME, name_item)
+            self.table.setItem(row, COL_TYPE, type_item)
+            self.table.setItem(row, COL_SIZE, size_item)
+            self.table.setItem(row, COL_STATUS, status_item)
 
             self.file_records[norm] = str(fpath.resolve())
 
+        self._renumber_rows()
         self._update_count()
 
+    def move_selected_up(self):
+        self.table.move_selected_up()
+
+    def move_selected_down(self):
+        self.table.move_selected_down()
+
+    def sort_files_by_name(self):
+        reverse = not self._sort_ascending
+        self.table.sort_by_name(reverse=reverse)
+        self._sort_ascending = not self._sort_ascending
+        self.btn_sort.setText("Sort A–Z" if self._sort_ascending else "Sort Z–A")
+
+    def _renumber_rows(self):
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, COL_ORDER)
+            if item is not None:
+                item.setText(str(r + 1))
+
+    def _on_rows_reordered(self):
+        self._renumber_rows()
+        self._update_reorder_buttons()
+        self._refresh_convert_button()
+
+    def _update_reorder_buttons(self):
+        can_edit = not self._converting
+        row_count = self.table.rowCount()
+        selected_rows = self.table.selected_row_indices()
+
+        self.btn_move_up.setEnabled(can_edit and bool(selected_rows) and selected_rows[0] > 0)
+        self.btn_move_down.setEnabled(can_edit and bool(selected_rows) and selected_rows[-1] < row_count - 1)
+        self.btn_sort.setEnabled(can_edit and row_count > 1)
+        self.btn_remove.setEnabled(can_edit and bool(selected_rows))
+        self.btn_clear.setEnabled(can_edit and row_count > 0)
+
     def remove_selected(self):
-        rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+        rows = sorted(self.table.selected_row_indices(), reverse=True)
         for row in rows:
-            path = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            path = self.table.item(row, COL_NAME).data(Qt.ItemDataRole.UserRole)
             self.file_records.pop(os.path.normcase(os.path.abspath(path)), None)
             self.table.removeRow(row)
+        self._renumber_rows()
         self._update_count()
 
     def clear_all(self):
         self.table.setRowCount(0)
         self.file_records.clear()
+        self._sort_ascending = True
+        self.btn_sort.setText("Sort A–Z")
         self.progress.setValue(0)
         self.progress.setFormat("Ready")
         self._update_count()
@@ -744,12 +1062,14 @@ class OmniConvertApp(QMainWindow):
     def _update_count(self):
         n = self.table.rowCount()
         self.lbl_count.setText(f"{n} file{'s' if n != 1 else ''} selected")
+        self.lbl_reorder_hint.setVisible(n > 1)
+        self._update_reorder_buttons()
         self._refresh_convert_button()
 
     def _on_row_double_click(self, index):
         row = index.row()
-        out_path = self.table.item(row, 3).data(Qt.ItemDataRole.UserRole)
-        src_path = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        out_path = self.table.item(row, COL_STATUS).data(Qt.ItemDataRole.UserRole)
+        src_path = self.table.item(row, COL_NAME).data(Qt.ItemDataRole.UserRole)
         target = out_path if (out_path and os.path.exists(out_path)) else src_path
         if target and os.path.exists(target):
             os.startfile(target)
@@ -778,15 +1098,15 @@ class OmniConvertApp(QMainWindow):
             self._refresh_convert_button()
             return
 
-        # Merging needs every file in the list, so re-run all of them.
+        # Merging needs every file in the list, so re-run all of them in table order.
         rows_to_run = list(range(row_count)) if merge_pdf else pending
         items = [
-            {"row": r, "path": self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)}
+            {"row": r, "path": self.table.item(r, COL_NAME).data(Qt.ItemDataRole.UserRole)}
             for r in rows_to_run
         ]
         self._active_signature = self._current_signature()
         for r in rows_to_run:
-            self.table.item(r, 3).setData(CONVERTED_ROLE, None)
+            self.table.item(r, COL_STATUS).setData(CONVERTED_ROLE, None)
 
         self.progress.setMaximum(len(items))
         self.progress.setValue(0)
@@ -818,13 +1138,13 @@ class OmniConvertApp(QMainWindow):
 
     def _on_item_started(self, row: int, text: str):
         if row < self.table.rowCount():
-            it = self.table.item(row, 3)
+            it = self.table.item(row, COL_STATUS)
             it.setText(text)
             it.setForeground(QColor("#d97706"))
 
     def _on_item_finished(self, row: int, success: bool, out_path: str, status_text: str):
         if row < self.table.rowCount():
-            it = self.table.item(row, 3)
+            it = self.table.item(row, COL_STATUS)
             it.setText(status_text)
             it.setForeground(QColor("#16a34a") if success else QColor("#dc2626"))
             if success and out_path:
@@ -853,18 +1173,28 @@ class OmniConvertApp(QMainWindow):
     # =========================================================================
     # CONVERTED-FILE TRACKING
     # =========================================================================
+    def _ordered_paths(self) -> List[str]:
+        return [
+            self.table.item(r, COL_NAME).data(Qt.ItemDataRole.UserRole)
+            for r in range(self.table.rowCount())
+        ]
+
     def _current_signature(self) -> str:
         """Settings that determine a file's output. Changing any of them
         means already-converted files need converting again."""
         target_ext = self.cmb_target.currentData() or ""
         merge = self.chk_merge.isChecked() and target_ext == "pdf"
-        return f"{target_ext}|{int(merge)}|{self.custom_output_dir}"
+        base = f"{target_ext}|{int(merge)}|{self.custom_output_dir}"
+        if merge:
+            # Merged PDF depends on the exact file list and order
+            return f"{base}|{'||'.join(self._ordered_paths())}"
+        return base
 
     def _pending_rows(self) -> List[int]:
         sig = self._current_signature()
         return [
             r for r in range(self.table.rowCount())
-            if self.table.item(r, 3).data(CONVERTED_ROLE) != sig
+            if self.table.item(r, COL_STATUS).data(CONVERTED_ROLE) != sig
         ]
 
     def _refresh_convert_button(self):
@@ -884,15 +1214,16 @@ class OmniConvertApp(QMainWindow):
         self.btn_convert.setText(text)
         self.btn_convert.setEnabled(enabled)
         self.btn_convert.setToolTip(
-            "Add new files, or change the format / output folder, to convert again"
+            "Add new files, reorder for merge, or change the format / output folder to convert again"
             if not enabled else ""
         )
 
     def _set_list_editing_enabled(self, enabled: bool):
         """Prevent the list from changing while a conversion is running."""
-        for w in (self.btn_remove, self.btn_clear, self.cmb_target,
-                  self.chk_merge, self.drop_zone):
+        for w in (self.cmb_target, self.chk_merge, self.drop_zone):
             w.setEnabled(enabled)
+        self.table.set_reordering_enabled(enabled)
+        self._update_reorder_buttons()
 
 
 def _force_light_theme(app: QApplication):
