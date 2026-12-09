@@ -195,9 +195,11 @@ def is_point_in_corner(
 class TrackpadHotCornerMonitor:
     """
     Lightweight, zero-hook trackpad/cursor hot-corner dwell detector.
-    Resting the cursor in `capture_corner` (default: bottom_left) for `dwell_seconds` (1.2s)
-    triggers a screenshot & question analysis without touching any keyboard keys or clicking.
-    Resting the cursor in `toggle_corner` (default: top_left) toggles the minimal overlay.
+    - Resting the cursor in `capture_corner` (default: bottom_left) triggers capture & analysis
+      (including any previously staged frames).
+    - Resting the cursor in `stage_corner` (default: top_left) stages the current screen into
+      the multi-shot buffer for long/scrollable questions (no API call yet).
+    - Resting the cursor in `toggle_corner` (default: top_right) toggles the minimal overlay.
     """
 
     def __init__(
@@ -205,16 +207,19 @@ class TrackpadHotCornerMonitor:
         trigger_cfg: Dict[str, Any],
         on_capture: Optional[Callable[[], None]] = None,
         on_toggle: Optional[Callable[[], None]] = None,
+        on_stage: Optional[Callable[[], None]] = None,
     ) -> None:
         self.cfg = trigger_cfg
         self.capture_corner = str(trigger_cfg.get("capture_corner", "bottom_left")).lower()
-        self.toggle_corner = str(trigger_cfg.get("toggle_corner", "top_left")).lower()
+        self.stage_corner = str(trigger_cfg.get("stage_corner", "top_left")).lower()
+        self.toggle_corner = str(trigger_cfg.get("toggle_corner", "top_right")).lower()
         self.dwell_seconds = max(0.3, float(trigger_cfg.get("dwell_seconds", 1.2)))
         self.corner_size_px = max(8, int(trigger_cfg.get("corner_size_px", 28)))
         self.poll_interval = max(0.03, float(trigger_cfg.get("poll_interval_ms", 80)) / 1000.0)
         self.cooldown_seconds = max(0.5, float(trigger_cfg.get("cooldown_seconds", 2.5)))
 
         self.on_capture = on_capture
+        self.on_stage = on_stage
         self.on_toggle = on_toggle
 
         self._active_corner: Optional[str] = None
@@ -258,6 +263,10 @@ class TrackpadHotCornerMonitor:
             x, y, screen_w, screen_h, self.capture_corner, self.corner_size_px
         ):
             detected = "capture"
+        elif self.stage_corner and is_point_in_corner(
+            x, y, screen_w, screen_h, self.stage_corner, self.corner_size_px
+        ):
+            detected = "stage"
         elif self.toggle_corner and is_point_in_corner(
             x, y, screen_w, screen_h, self.toggle_corner, self.corner_size_px
         ):
@@ -297,6 +306,11 @@ class TrackpadHotCornerMonitor:
                         self.on_capture()
                     except Exception as exc:
                         print(f"[TrackpadTrigger] Capture callback error: {exc}")
+                elif action == "stage" and self.on_stage:
+                    try:
+                        self.on_stage()
+                    except Exception as exc:
+                        print(f"[TrackpadTrigger] Stage callback error: {exc}")
                 elif action == "toggle" and self.on_toggle:
                     try:
                         self.on_toggle()

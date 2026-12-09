@@ -35,11 +35,14 @@
   "trigger": {
     "mode": "hot_corner",
     "capture_corner": "bottom_left",
-    "toggle_corner": "top_left",
+    "stage_corner": "top_left",
+    "toggle_corner": "top_right",
     "dwell_seconds": 0.7,
     "corner_size_px": 28,
     "poll_interval_ms": 80,
-    "cooldown_seconds": 2.0
+    "cooldown_seconds": 2.0,
+    "stage_timeout_seconds": 90.0,
+    "max_staged_frames": 5
   },
   "overlay": {
     "width": 260,

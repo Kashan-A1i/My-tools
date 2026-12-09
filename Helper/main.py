@@ -2,7 +2,8 @@ import argparse
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Dict, List
+import time
+from typing import Any, Dict, List, Optional
 
 # Ensure local package imports work regardless of the caller's working directory
 _PROJECT_DIR = str(Path(__file__).resolve().parent)
@@ -13,9 +14,9 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal, Qt
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from src.capture import ScreenCapturer
+from src.capture import CapturedFrame, ScreenCapturer
 from src.config import load_config
-from src.extractor import QuestionExtractor
+from src.extractor import QuestionExtractor, QuestionPayload
 from src.overlay import AmbientOverlayHUD
 from src.reasoning import ReasoningEngine, ReasoningResult
 from src.win32_utils import TrackpadHotCornerMonitor
@@ -25,9 +26,11 @@ class AnalysisWorker(QThread):
     """
     On-demand background worker thread.
     Live screen observation is disabled; captures and analyzes ONLY when triggered.
+    Supports multi-shot staging for long/scrollable questions.
     """
 
     scanning_started = pyqtSignal(bool)  # forced: bool
+    stage_updated = pyqtSignal(int)      # staged frame count
     result_ready = pyqtSignal(object)    # ReasoningResult
 
     def __init__(self, config: Dict[str, Any]) -> None:
@@ -37,18 +40,41 @@ class AnalysisWorker(QThread):
         self.extractor = QuestionExtractor(config["ocr"])
         self.reasoning = ReasoningEngine(config["llm"])
 
+        trigger_cfg = config.get("trigger", {})
+        self._stage_timeout_s = max(10.0, float(trigger_cfg.get("stage_timeout_seconds", 90.0)))
+        self._max_staged_frames = max(1, int(trigger_cfg.get("max_staged_frames", 5)))
+        self._staged_frames: List[CapturedFrame] = []
+        self._staged_at: float = 0.0
+
         self._running = True
         self._capture_requested = False
+        self._stage_requested = False
+        self._clear_stage_requested = False
         self._wake_event = threading.Event()
 
     def request_force_capture(self) -> None:
-        """Trigger an immediate on-demand screenshot + question analysis."""
+        """Trigger an immediate on-demand screenshot + question analysis (including staged frames)."""
         self._capture_requested = True
+        self._wake_event.set()
+
+    def request_stage_capture(self) -> None:
+        """Capture and stage the current screen for a multi-part/scrollable question (no API call)."""
+        self._stage_requested = True
+        self._wake_event.set()
+
+    def request_clear_staged(self) -> None:
+        """Discard any staged screenshots."""
+        self._clear_stage_requested = True
         self._wake_event.set()
 
     def stop(self) -> None:
         self._running = False
         self._wake_event.set()
+
+    def _prune_expired_staged(self) -> None:
+        if self._staged_frames and (time.monotonic() - self._staged_at) > self._stage_timeout_s:
+            self._staged_frames.clear()
+            self._staged_at = 0.0
 
     def run(self) -> None:
         while self._running:
@@ -58,15 +84,69 @@ class AnalysisWorker(QThread):
             if not self._running:
                 break
 
+            if self._clear_stage_requested:
+                self._clear_stage_requested = False
+                self._staged_frames.clear()
+                self._staged_at = 0.0
+                self.stage_updated.emit(0)
+
+            if self._stage_requested:
+                self._stage_requested = False
+                self._process_stage_cycle()
+
             if self._capture_requested:
                 self._capture_requested = False
                 self._process_single_cycle()
 
-    def _process_single_cycle(self) -> None:
+    def _process_stage_cycle(self) -> None:
         try:
-            self.scanning_started.emit(True)
+            self._prune_expired_staged()
             frame = self.capturer.grab_frame(force=True)
             if frame is None:
+                return
+            if len(self._staged_frames) >= self._max_staged_frames:
+                self._staged_frames.pop(0)
+            self._staged_frames.append(frame)
+            self._staged_at = time.monotonic()
+            self.stage_updated.emit(len(self._staged_frames))
+        except Exception as exc:
+            print(f"[Stage] Error staging frame: {exc}")
+
+    def _build_payload(self, frames: List[CapturedFrame]) -> Optional[QuestionPayload]:
+        if len(frames) == 1 or self.extractor.active_engine == "vision":
+            return self.extractor.extract_payload(frames[-1].image, force=True)
+
+        chunks: List[str] = []
+        for idx, frm in enumerate(frames, start=1):
+            txt = self.extractor.run_ocr(frm.image).strip()
+            if txt:
+                chunks.append(f"[Page {idx}]\n{txt}")
+        if not chunks:
+            return QuestionPayload(
+                question_stem="[Multimodal Vision Frame Analysis]",
+                options=[],
+                is_mcq=False,
+                question_type="vision_direct",
+                raw_text="",
+                ocr_engine_used="vision",
+            )
+        return self.extractor.parse_text(
+            "\n\n".join(chunks),
+            force=True,
+            engine_name=self.extractor.active_engine,
+        )
+
+    def _process_single_cycle(self) -> None:
+        try:
+            self._prune_expired_staged()
+            staged = list(self._staged_frames)
+            self._staged_frames.clear()
+            self._staged_at = 0.0
+
+            self.scanning_started.emit(True)
+            frame = self.capturer.grab_frame(force=True)
+            all_frames = staged + ([frame] if frame is not None else [])
+            if not all_frames:
                 self.result_ready.emit(
                     ReasoningResult(
                         has_question=False,
@@ -76,7 +156,7 @@ class AnalysisWorker(QThread):
                 )
                 return
 
-            payload = self.extractor.extract_payload(frame.image, force=True)
+            payload = self._build_payload(all_frames)
             if payload is None:
                 self.result_ready.emit(
                     ReasoningResult(
@@ -88,7 +168,7 @@ class AnalysisWorker(QThread):
 
             result: ReasoningResult = self.reasoning.analyze(
                 payload=payload,
-                png_bytes=frame.png_bytes,
+                frames=[f.png_bytes for f in all_frames],
             )
             self.result_ready.emit(result)
 
@@ -107,6 +187,7 @@ class ControllerBridge(QObject):
 
     sig_toggle_overlay = pyqtSignal()
     sig_force_capture = pyqtSignal()
+    sig_stage_capture = pyqtSignal()
     sig_quit = pyqtSignal()
 
 
@@ -147,7 +228,8 @@ def run_self_test(config: Dict[str, Any]) -> int:
     monitor = TrackpadHotCornerMonitor(
         {
             "capture_corner": "bottom_left",
-            "toggle_corner": "top_left",
+            "stage_corner": "top_left",
+            "toggle_corner": "top_right",
             "dwell_seconds": 1.2,
             "corner_size_px": 28,
             "cooldown_seconds": 2.0,
@@ -160,9 +242,13 @@ def run_self_test(config: Dict[str, Any]) -> int:
     assert monitor.step(5, 1075, 1920, 1080, now=13.5) is None, "Should not re-fire without leaving corner"
     assert monitor.step(500, 500, 1920, 1080, now=14.0) is None, "Left corner"
     assert monitor.step(5, 5, 1920, 1080, now=14.5) is None, "Entered top-left corner"
-    toggle_fired = monitor.step(5, 5, 1920, 1080, now=15.8)
-    assert toggle_fired == "toggle", f"Expected 'toggle' after top-left dwell, got {toggle_fired}"
-    print("  -> Verified bottom-left capture dwell (1.2s) & top-left hide/show dwell (1.2s)")
+    stage_fired = monitor.step(5, 5, 1920, 1080, now=15.8)
+    assert stage_fired == "stage", f"Expected 'stage' after top-left dwell, got {stage_fired}"
+    assert monitor.step(500, 500, 1920, 1080, now=16.0) is None, "Left top-left corner"
+    assert monitor.step(1915, 5, 1920, 1080, now=17.0) is None, "Entered top-right corner"
+    toggle_fired = monitor.step(1915, 5, 1920, 1080, now=18.3)
+    assert toggle_fired == "toggle", f"Expected 'toggle' after top-right dwell, got {toggle_fired}"
+    print("  -> Verified bottom-left capture, top-left stage, & top-right toggle dwell")
 
     print("[Self-Test] 3. Testing Multi-Question OCR & Live LLM Reasoning...")
     extractor = QuestionExtractor(config["ocr"])
@@ -228,17 +314,34 @@ def main() -> int:
     menu_sep = menu.addSeparator()
 
     act_capture = QAction("Capture Now", menu)
+    act_stage = QAction("Add Page (+)", menu)
+    act_clear_stage = QAction("Clear Staged Pages", menu)
+    act_clear_stage.setVisible(False)
     act_toggle_hud = QAction("Show / Hide Window", menu)
     act_quit = QAction("Quit", menu)
 
     menu.addAction(act_capture)
+    menu.addAction(act_stage)
+    menu.addAction(act_clear_stage)
     menu.addAction(act_toggle_hud)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
     tray.show()
 
+    def on_stage_updated(count: int) -> None:
+        if count > 0:
+            act_clear_stage.setText(f"Clear Staged Pages ({count})")
+            act_clear_stage.setVisible(True)
+            hud.update_lines([f"+{count}"])
+            tray.setToolTip(f"Staged {count} page(s) — scroll & dwell bottom-left to solve")
+        else:
+            act_clear_stage.setVisible(False)
+            hud.clear()
+            tray.setToolTip("Ready")
+
     def on_result_ready(res: ReasoningResult) -> None:
+        act_clear_stage.setVisible(False)
         lines = res.format_lines()
         hud.update_lines(lines)
 
@@ -259,16 +362,19 @@ def main() -> int:
             no_ans_action.setVisible(True)
             tray.setToolTip("—")
 
+    worker.stage_updated.connect(on_stage_updated)
     worker.result_ready.connect(on_result_ready)
 
     # 4. Trackpad Hot-Corner Monitor Bridge (no keyboard keys touched)
     bridge = ControllerBridge()
     bridge.sig_toggle_overlay.connect(hud.toggle_visibility)
     bridge.sig_force_capture.connect(worker.request_force_capture)
+    bridge.sig_stage_capture.connect(worker.request_stage_capture)
 
     corner_monitor = TrackpadHotCornerMonitor(
         config.get("trigger", {}),
         on_capture=bridge.sig_force_capture.emit,
+        on_stage=bridge.sig_stage_capture.emit,
         on_toggle=bridge.sig_toggle_overlay.emit,
     )
 
@@ -283,6 +389,8 @@ def main() -> int:
     bridge.sig_quit.connect(clean_shutdown)
 
     act_capture.triggered.connect(worker.request_force_capture)
+    act_stage.triggered.connect(worker.request_stage_capture)
+    act_clear_stage.triggered.connect(worker.request_clear_staged)
     act_toggle_hud.triggered.connect(hud.toggle_visibility)
     act_quit.triggered.connect(clean_shutdown)
 

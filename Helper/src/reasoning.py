@@ -119,9 +119,14 @@ class ReasoningEngine:
         self,
         payload: QuestionPayload,
         png_bytes: Optional[bytes] = None,
+        frames: Optional[List[bytes]] = None,
     ) -> ReasoningResult:
-        """Analyze extracted QuestionPayload (and/or screenshot bytes) and return question numbers + key answers."""
+        """Analyze extracted QuestionPayload and/or one or more sequential screenshots."""
         start_t = time.perf_counter()
+
+        image_list: List[bytes] = [b for b in (frames or []) if b]
+        if not image_list and png_bytes:
+            image_list = [png_bytes]
 
         if not self.is_configured():
             return ReasoningResult(
@@ -136,9 +141,9 @@ class ReasoningEngine:
 
         try:
             if self.provider == "openai":
-                raw_resp, used_model = self._call_openai(payload, png_bytes)
+                raw_resp, used_model = self._call_openai(payload, image_list)
             else:
-                raw_resp, used_model = self._call_gemini_with_failover(payload, png_bytes)
+                raw_resp, used_model = self._call_gemini_with_failover(payload, image_list)
 
             latency_ms = int((time.perf_counter() - start_t) * 1000)
             parsed = self._parse_json_response(raw_resp)
@@ -194,44 +199,41 @@ class ReasoningEngine:
         return "image/png"
 
     def _call_gemini_with_failover(
-        self, payload: QuestionPayload, png_bytes: Optional[bytes]
+        self, payload: QuestionPayload, frames: List[bytes]
     ) -> tuple[str, str]:
         api_key = str(self.cfg.get("gemini_api_key", "")).strip()
-        timeout = float(self.cfg.get("timeout_seconds", 6.0))
+        base_timeout = float(self.cfg.get("timeout_seconds", 6.0))
+        timeout = base_timeout + (2.5 * max(0, len(frames) - 1))
         models = self._get_gemini_model_chain()
-        mime_type = self._detect_image_mime(png_bytes) if png_bytes else "image/jpeg"
 
-        parts = []
-        if payload.question_type == "vision_direct" and png_bytes:
-            parts.append(
-                {
-                    "text": (
-                        f"{SYSTEM_PROMPT}\n\n"
-                        "Inspect this screenshot, find all visible questions and their question numbers, "
-                        "and return the JSON response."
-                    )
-                }
-            )
+        multi_hint = (
+            f"The {len(frames)} attached screenshots are sequential top-to-bottom scrolled views "
+            "of the same page/question(s). Combine them in order, ignore repeated sticky headers "
+            "or overlapping lines, and answer each complete question once."
+            if len(frames) > 1
+            else "Inspect this screenshot, find all visible questions and their question numbers, "
+            "and return the JSON response."
+        )
+
+        parts: List[Dict[str, Any]] = []
+        if payload.question_type == "vision_direct" and frames:
+            parts.append({"text": f"{SYSTEM_PROMPT}\n\n{multi_hint}"})
+        else:
+            extra = f"\n\n{multi_hint}" if len(frames) > 1 else ""
+            user_text = f"{SYSTEM_PROMPT}\n\n{payload.to_prompt_text()}{extra}"
+            parts.append({"text": user_text})
+
+        for idx, img_bytes in enumerate(frames, start=1):
+            if len(frames) > 1:
+                parts.append({"text": f"[Screenshot {idx} of {len(frames)}]"})
             parts.append(
                 {
                     "inline_data": {
-                        "mime_type": mime_type,
-                        "data": base64.b64encode(png_bytes).decode("ascii"),
+                        "mime_type": self._detect_image_mime(img_bytes),
+                        "data": base64.b64encode(img_bytes).decode("ascii"),
                     }
                 }
             )
-        else:
-            user_text = f"{SYSTEM_PROMPT}\n\n{payload.to_prompt_text()}"
-            parts.append({"text": user_text})
-            if png_bytes:
-                parts.append(
-                    {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": base64.b64encode(png_bytes).decode("ascii"),
-                        }
-                    }
-                )
 
         body = {
             "contents": [{"parts": parts}],
@@ -323,11 +325,12 @@ class ReasoningEngine:
             return resp.text[:100]
 
     def _call_openai(
-        self, payload: QuestionPayload, png_bytes: Optional[bytes]
+        self, payload: QuestionPayload, frames: List[bytes]
     ) -> tuple[str, str]:
         api_key = str(self.cfg.get("openai_api_key", "")).strip()
         model = str(self.cfg.get("openai_model", "gpt-4o-mini")).strip()
-        timeout = float(self.cfg.get("timeout_seconds", 12.0))
+        base_timeout = float(self.cfg.get("timeout_seconds", 12.0))
+        timeout = base_timeout + (2.5 * max(0, len(frames) - 1))
 
         url = "https://api.openai.com/v1/chat/completions"
         headers = {
@@ -336,21 +339,34 @@ class ReasoningEngine:
         }
 
         user_content: Any
-        if png_bytes:
-            b64_img = base64.b64encode(png_bytes).decode("ascii")
-            prompt_text = (
-                "Extract all visible questions and their question numbers from this screen capture."
-                if payload.question_type == "vision_direct"
-                else payload.to_prompt_text()
-            )
-            mime_type = self._detect_image_mime(png_bytes)
-            user_content = [
-                {"type": "text", "text": prompt_text},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime_type};base64,{b64_img}", "detail": "low"},
-                },
-            ]
+        if frames:
+            if len(frames) > 1:
+                multi_text = (
+                    f"The {len(frames)} attached screenshots are sequential top-to-bottom scrolled views "
+                    "of the same page/question(s). Combine them in order, ignore overlapping lines or "
+                    "sticky headers, and extract all complete questions and their answers."
+                )
+                prompt_text = (
+                    multi_text
+                    if payload.question_type == "vision_direct"
+                    else f"{payload.to_prompt_text()}\n\n{multi_text}"
+                )
+            else:
+                prompt_text = (
+                    "Extract all visible questions and their question numbers from this screen capture."
+                    if payload.question_type == "vision_direct"
+                    else payload.to_prompt_text()
+                )
+            user_content = [{"type": "text", "text": prompt_text}]
+            for img_bytes in frames:
+                b64_img = base64.b64encode(img_bytes).decode("ascii")
+                mime_type = self._detect_image_mime(img_bytes)
+                user_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime_type};base64,{b64_img}", "detail": "low"},
+                    }
+                )
         else:
             user_content = payload.to_prompt_text()
 

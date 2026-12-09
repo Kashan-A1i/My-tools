@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict
 
 try:
@@ -46,11 +47,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "trigger": {
         "mode": "hot_corner",
         "capture_corner": "bottom_left",
-        "toggle_corner": "top_left",
+        "stage_corner": "top_left",
+        "toggle_corner": "top_right",
         "dwell_seconds": 0.7,
         "corner_size_px": 28,
         "poll_interval_ms": 80,
         "cooldown_seconds": 2.0,
+        "stage_timeout_seconds": 90.0,
+        "max_staged_frames": 5,
     },
     "overlay": {
         "width": 260,
@@ -108,9 +112,16 @@ def _load_env_file(env_file: Path) -> None:
         pass
 
 
+def _get_base_dir() -> Path:
+    """Return the application directory (works both from source and PyInstaller exe)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
 def load_config(config_path: str = "config.json") -> Dict[str, Any]:
     """Load configuration from config.json and apply .env / environment overrides."""
-    base_dir = Path(__file__).resolve().parent.parent
+    base_dir = _get_base_dir()
     env_file = base_dir / ".env"
     _load_env_file(env_file)
 

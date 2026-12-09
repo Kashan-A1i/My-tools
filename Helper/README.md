@@ -12,8 +12,9 @@ A lightweight, minimal Python/PyQt6 desktop application for on-demand screen-rea
   - Uses `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` so the HUD is **100% invisible to screen captures**—preventing feedback loops where the assistant captures its own overlay.
   - Anchored to the bottom-right corner of the primary display with a subtle dark translucent pill and smooth opacity fade transitions.
 - **Zero-Hook Trackpad Hot-Corner Trigger:**
-  - No keyboard hooks required: resting the cursor in the **bottom-left corner** (`capture_corner`) for `1.2s` triggers an on-demand screen capture and analysis.
-  - Resting the cursor in the **top-left corner** (`toggle_corner`) for `1.2s` hides or reveals the HUD overlay.
+  - No keyboard hooks required: resting the cursor in the **bottom-left corner** (`capture_corner`) triggers an on-demand screen capture and analysis (automatically including any staged pages).
+  - Resting the cursor in the **top-left corner** (`stage_corner`) stages the current screen into a multi-shot buffer (`+1`, `+2`, …) for long/scrollable questions without making an API call yet.
+  - Resting the cursor in the **top-right corner** (`toggle_corner`) hides or reveals the HUD overlay.
 - **Hybrid OCR & Vision Question Extraction:**
   - Supports offline OCR engines (`rapidocr-onnxruntime`, `winocr`, `pytesseract`) as well as direct multimodal **Vision API** analysis (`Gemini Flash/Lite` or `GPT-4o-mini`).
   - Automatically parses multi-line question stems and multiple-choice options into a structured `QuestionPayload`.
@@ -78,6 +79,7 @@ python main.py --self-test
 
 | Trigger | Action | Description |
 | :--- | :--- | :--- |
-| **Bottom-Left Corner (`1.2s` dwell)** | **Capture & Analyze** | Captures the screen and runs OCR/LLM question analysis. |
-| **Top-Left Corner (`1.2s` dwell)** | **Toggle Overlay HUD** | Hides or reveals the bottom-right HUD window. |
-| **System Tray Icon (Right-Click)** | **Tray Menu** | View latest answers, trigger `Capture Now`, `Show / Hide Window`, or `Quit`. |
+| **Bottom-Left Corner (`dwell_seconds`)** | **Capture & Analyze** | Captures the screen (combining any staged pages) and runs OCR/LLM question analysis. |
+| **Top-Left Corner (`dwell_seconds`)** | **Add / Stage Page (`+1`)** | Stages the current screen for long/scrollable questions; scroll down and dwell Bottom-Left to solve all pages together. |
+| **Top-Right Corner (`dwell_seconds`)** | **Toggle Overlay HUD** | Hides or reveals the bottom-right HUD window. |
+| **System Tray Icon (Right-Click)** | **Tray Menu** | View latest answers, trigger `Capture Now`, `Add Page (+)`, `Clear Staged Pages`, `Show / Hide Window`, or `Quit`. |
